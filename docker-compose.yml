@@ -1,0 +1,114 @@
+version: "3"
+#
+networks:
+  forgejo:
+    external: false
+
+services:
+  dind:
+    image: docker:dind
+    container_name: dind_container
+    privileged: true
+    restart: always
+    networks:
+      - forgejo
+    environment:
+      - DOCKER_TLS_CERTDIR=
+    command:
+      - dockerd
+      - --host=tcp://0.0.0.0:2375
+      - --host=unix:///var/run/docker.sock
+      - --storage-driver=overlay2
+
+  db:
+    image: postgres:14
+    container_name: forgejo-db
+    environment:
+      - POSTGRES_USER=forgejo
+      - POSTGRES_PASSWORD=${FORGEJO_DB_PASSWORD}
+      - POSTGRES_DB=forgejo
+    volumes:
+      - ./postgres:/var/lib/postgresql/data
+    restart: always
+    networks:
+      - forgejo
+
+  server:
+    image: codeberg.org/forgejo/forgejo:13.0.1
+    container_name: forgejo
+    depends_on:
+      - db
+    environment:
+      - USER_UID=1000
+      - USER_GID=1000
+
+      - FORGEJO__database__DB_TYPE=postgres
+      - FORGEJO__database__HOST=db:5432
+      - FORGEJO__database__NAME=forgejo
+      - FORGEJO__database__USER=forgejo
+      - FORGEJO__database__PASSWD=${FORGEJO_DB_PASSWORD}
+
+      # habilita actions
+      - FORGEJO__actions__ENABLED=true
+
+      # habilita container registry interno
+      - FORGEJO__container__ENABLED=true
+
+      # URL pública/base
+      - FORGEJO__server__ROOT_URL=${FORGEJO_EXTERNAL_URL}
+    volumes:
+      - ./data:/data
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    ports:
+      - "3000:3000" # Web
+      - "222:22" # SSH Git
+    restart: always
+    networks:
+      - forgejo
+
+  runner:
+    container_name: forgejo-runner
+    image: code.forgejo.org/forgejo/runner:6.2.2
+    depends_on:
+      - server
+      - dind
+    privileged: true
+    user: "0:0"
+    networks:
+      - forgejo
+    restart: always
+    working_dir: /runner
+    volumes:
+      - ./runner-data:/runner
+    env_file:
+      - .env
+    environment:
+      - DOCKER_HOST=tcp://dind:2375
+    entrypoint: >
+      sh -c '
+        while ! nc -z server 3000; do
+          echo "Aguardando o Forgejo (server:3000) iniciar...";
+          sleep 5;
+        done;
+
+        while ! nc -z dind 2375; do
+          echo "Aguardando o Docker-in-Docker (dind:2375) iniciar...";
+          sleep 5;
+        done;
+
+        # registra o runner se ainda não estiver registrado
+        if [ ! -f ".runner" ]; then
+          echo "[runner] registrando runner no Forgejo...";
+          forgejo-runner register --no-interactive \
+            --instance "$FORGEJO_INSTANCE_URL" \
+            --token "$FORGEJO_RUNNER_TOKEN" \
+            --name "$FORGEJO_RUNNER_NAME" \
+            --labels "$FORGEJO_RUNNER_LABEL_STRUCT";
+        else
+          echo "[runner] .runner já existe, pulando registro...";
+        fi;
+
+        echo "[runner] iniciando daemon...";
+        exec forgejo-runner daemon
+      '
